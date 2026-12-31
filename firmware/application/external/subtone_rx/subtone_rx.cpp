@@ -1,3 +1,12 @@
+/*
+## v1.2.0 (Claude Opus 5.6 - Max) - 30/12/2026
+- **Adicionado:** áudio do canal ligado junto com a recepção, com controle de volume.
+
+## v1.1.0 (Claude Opus 5.6 - Max) - 30/12/2026
+- **Corrigido:** a tela não pisca mais; só é redesenhado o que mudou.
+- **Adicionado:** leitura de DCS no painel e no histórico, com o código equivalente na polaridade invertida.
+- **Alterado:** histórico mostra a frequência com 4 casas (146.5125) e o tipo do subtom também nas telas menores.
+*/
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "subtone_rx.hpp"
 
@@ -10,6 +19,15 @@ namespace ui {
 
 namespace {
 
+constexpr Color kCardBg{20, 24, 34};
+constexpr Color kDtmfBg{12, 16, 24};
+constexpr Color kBorder{56, 64, 84};
+constexpr Color kMeterBg{36, 40, 54};
+constexpr Color kDimText{110, 118, 136};
+constexpr Color kCyan{0, 220, 255};
+constexpr Color kBlue{48, 120, 220};
+constexpr Color kAmber{255, 190, 60};
+
 size_t append_str(char* dst, size_t max_len, size_t pos, const char* src) {
     while (*src != '\0' && (pos + 1U) < max_len) {
         dst[pos++] = *src++;
@@ -18,12 +36,12 @@ size_t append_str(char* dst, size_t max_len, size_t pos, const char* src) {
     return pos;
 }
 
-size_t append_uint(char* dst, size_t max_len, size_t pos, uint32_t value, uint8_t min_digits = 1U) {
+size_t append_uint(char* dst, size_t max_len, size_t pos, uint32_t value, uint8_t min_digits = 1U, uint8_t base = 10U) {
     char tmp[12];
     size_t n = 0;
     do {
-        tmp[n++] = static_cast<char>('0' + (value % 10U));
-        value /= 10U;
+        tmp[n++] = static_cast<char>('0' + (value % base));
+        value /= base;
     } while (value > 0U && n < sizeof(tmp));
 
     while (n < min_digits && n < sizeof(tmp)) {
@@ -36,52 +54,86 @@ size_t append_uint(char* dst, size_t max_len, size_t pos, uint32_t value, uint8_
     return pos;
 }
 
-size_t format_ctcss(uint16_t tenths, char* out, size_t max_len) {
-    size_t p = 0;
-    if (tenths == 0U) {
-        return append_str(out, max_len, p, "SEM SUBTOM");
+size_t pad_to(char* dst, size_t max_len, size_t pos, size_t column) {
+    while (pos < column && (pos + 1U) < max_len) {
+        dst[pos++] = ' ';
     }
-    p = append_str(out, max_len, p, "CTCSS ");
-    p = append_uint(out, max_len, p, static_cast<uint32_t>(tenths / 10U));
-    p = append_str(out, max_len, p, ".");
-    p = append_uint(out, max_len, p, static_cast<uint32_t>(tenths % 10U));
-    p = append_str(out, max_len, p, " Hz");
-    return p;
+    dst[pos] = '\0';
+    return pos;
 }
 
-size_t format_freq_mhz(int64_t hz, char* out, size_t max_len) {
+size_t append_reading(char* dst, size_t max_len, size_t p, const SubtoneReading& r) {
+    if (r.type == SubtoneRxIPC::kEventDcs) {
+        p = append_str(dst, max_len, p, "DCS ");
+        p = append_uint(dst, max_len, p, r.value, 3U, 8U);
+        return append_str(dst, max_len, p, "N");
+    }
+    p = append_str(dst, max_len, p, "CTCSS ");
+    p = append_uint(dst, max_len, p, r.value / 10U);
+    p = append_str(dst, max_len, p, ".");
+    p = append_uint(dst, max_len, p, r.value % 10U);
+    return append_str(dst, max_len, p, " Hz");
+}
+
+// O mesmo sinal DCS lido por um rádio com a polaridade invertida
+size_t append_dcs_alt(char* dst, size_t max_len, size_t p, const SubtoneReading& r) {
+    p = append_str(dst, max_len, p, "=");
+    p = append_uint(dst, max_len, p, r.dcs_alt, 3U, 8U);
+    return append_str(dst, max_len, p, "I");
+}
+
+size_t append_freq_mhz(char* dst, size_t max_len, size_t p, int64_t hz) {
     if (hz < 0) hz = 0;
     const uint32_t mhz = static_cast<uint32_t>(hz / 1'000'000LL);
-    const uint32_t khz = static_cast<uint32_t>((hz % 1'000'000LL) / 1'000LL);
-    size_t p = 0;
-    if (mhz < 100U) p = append_str(out, max_len, p, " ");
-    if (mhz < 10U)  p = append_str(out, max_len, p, " ");
-    p = append_uint(out, max_len, p, mhz);
-    p = append_str(out, max_len, p, ".");
-    p = append_uint(out, max_len, p, khz, 3U);
-    return p;
+    if (mhz < 100U) p = append_str(dst, max_len, p, " ");
+    if (mhz < 10U)  p = append_str(dst, max_len, p, " ");
+    p = append_uint(dst, max_len, p, mhz);
+    p = append_str(dst, max_len, p, ".");
+    return append_uint(dst, max_len, p, static_cast<uint32_t>((hz % 1'000'000LL) / 100LL), 4U);
+}
+
+// Escreve por cima do texto anterior com fundo opaco e completa a linha até o fim da
+// área. Como nada é apagado antes, a troca de texto não pisca.
+void draw_line(Painter& painter, Rect area, const Style& style, std::string_view text) {
+    const int    char_w = style.font.char_width();
+    const size_t cols   = static_cast<size_t>(area.width() / char_w);
+    if (text.size() > cols) text = text.substr(0, cols);
+
+    painter.draw_string(area.location(), style, text);
+    const int used = static_cast<int>(text.size()) * char_w;
+    if (used < area.width()) {
+        painter.fill_rectangle({area.left() + used, area.top(), area.width() - used, style.font.line_height()},
+                               style.background);
+    }
 }
 
 }  // namespace
 
 /* SubtoneDashboard ******************************************************/
 
-void SubtoneDashboard::set_live_state(uint8_t rssi,
-                                      uint8_t squelch,
-                                      bool carrier,
-                                      uint16_t ctcss_tenths,
-                                      bool hold,
-                                      bool bb_ok) {
-    rssi_         = rssi;
-    squelch_      = squelch;
-    carrier_      = carrier;
-    hold_         = hold;
-    bb_ok_        = bb_ok;
-    active_ctcss_ = ctcss_tenths;
-    if (ctcss_tenths != 0U) {
-        held_ctcss_ = ctcss_tenths;
+void SubtoneDashboard::mark(uint8_t parts) {
+    if (parts != 0U) {
+        parts_ |= parts;
+        set_dirty();
     }
-    set_dirty();
+}
+
+void SubtoneDashboard::set_live_state(const SubtoneLiveState& now) {
+    uint8_t parts = 0U;
+    if (now.rssi != live_.rssi || now.squelch != live_.squelch) {
+        parts |= kPartMeter;
+    }
+    if (now.carrier != live_.carrier || now.hold != live_.hold) {
+        parts |= kPartMeter | kPartStatus;
+    }
+    if (now.bb_ok != live_.bb_ok || !(now.active == live_.active)) {
+        parts |= kPartStatus;
+    }
+    live_ = now;
+    if (now.active.type != SubtoneRxIPC::kEventNone) {
+        held_ = now.active;
+    }
+    mark(parts);
 }
 
 void SubtoneDashboard::push_dtmf(char digit) {
@@ -91,7 +143,7 @@ void SubtoneDashboard::push_dtmf(char digit) {
     }
     dtmf_buf_[dtmf_len_++] = digit;
     dtmf_buf_[dtmf_len_]   = '\0';
-    set_dirty();
+    mark(kPartDtmf);
 }
 
 void SubtoneDashboard::push_history(const SubtoneHistoryEntry& entry) {
@@ -103,226 +155,220 @@ void SubtoneDashboard::push_history(const SubtoneHistoryEntry& entry) {
     if (history_count_ < kMaxHistory) {
         history_count_++;
     }
-    set_dirty();
+    mark(kPartHistory);
 }
 
 void SubtoneDashboard::clear() {
-    held_ctcss_    = 0U;
+    held_          = {};
     dtmf_len_      = 0U;
     dtmf_buf_[0]   = '\0';
     history_count_ = 0U;
-    set_dirty();
+    mark(kPartStatus | kPartDtmf | kPartHistory);
 }
 
-void SubtoneDashboard::draw_main_card(Painter& painter, Rect area) {
-    const Coord x0 = area.left();
-    const Coord y0 = area.top();
-    const Coord w  = area.width();
-    const Coord h  = area.height();
+SubtoneDashboard::Layout SubtoneDashboard::layout() const {
+    const auto r  = screen_rect();
+    const int x0  = r.left();
+    const int y0  = r.top();
+    const int w   = r.width();
+    const int h   = r.height();
+    const int pad = 4;
+    const int dtmf_h = 24;
 
-    const Color bg_card  = Color(20, 24, 34);
-    const Color border_c = Color(56, 64, 84);
-    const Color cyan_c   = Color(0, 220, 255);
-    const Color blue_c   = Color(48, 120, 220);
+    if (w > h) {
+        // Modo horizontal (ex.: 320x240)
+        const int left_w = w / 2 - pad;
+        const int card_h = 68;
+        const int hx     = x0 + pad + left_w + pad;
+        return {{x0 + pad, y0 + pad, left_w, card_h},
+                {x0 + pad, y0 + pad + card_h + pad, left_w, dtmf_h},
+                {hx, y0 + pad, w - left_w - pad * 3, h - pad * 2}};
+    }
 
-    const uint16_t shown_ctcss = (active_ctcss_ != 0U)
-                                     ? active_ctcss_
-                                     : (hold_ ? held_ctcss_ : 0U);
+    // Modo vertical (320x480 PortaRF e 240x320 H2/H4M)
+    const int inner_w = w - pad * 2;
+    const int card_h  = (h >= 340) ? 72 : 66;
+    const int dtmf_y  = y0 + pad + card_h + pad;
+    const int hist_y  = dtmf_y + dtmf_h + pad;
+    return {{x0 + pad, y0 + pad, inner_w, card_h},
+            {x0 + pad, dtmf_y, inner_w, dtmf_h},
+            {x0 + pad, hist_y, inner_w, y0 + h - hist_y - pad}};
+}
+
+// Fundos e molduras: só na abertura ou quando a tela inteira precisa ser refeita
+void SubtoneDashboard::draw_frames(Painter& painter, const Layout& l) {
+    const Color bg = Theme::getInstance()->bg_darkest->background;
+
+    painter.fill_rectangle(screen_rect(), bg);
+    painter.fill_rectangle(l.card, kCardBg);
+    painter.fill_rectangle(l.dtmf, kDtmfBg);
+    painter.draw_rectangle(l.dtmf, kBorder);
+    painter.draw_rectangle(l.history, kBorder);
+
+    const Style s5_hdr{font::fixed_5x8(), bg, Color::yellow()};
+    painter.draw_string({l.history.left() + 5, l.history.top() + 4}, s5_hdr, "HISTORICO");
+    painter.draw_hline({l.history.left() + 2, l.history.top() + 14}, l.history.width() - 4, kBorder);
+}
+
+void SubtoneDashboard::draw_status(Painter& painter, Rect card) {
+    const bool has_tone       = live_.active.type != SubtoneRxIPC::kEventNone;
+    const bool show_held      = live_.hold && held_.type != SubtoneRxIPC::kEventNone;
+    const SubtoneReading shown = has_tone ? live_.active : (show_held ? held_ : SubtoneReading{});
 
     Color status_col       = Color::light_grey();
     const char* status_txt = "AGUARDANDO";
-
-    if (!bb_ok_) {
+    if (!live_.bb_ok) {
         status_col = Color::red();
         status_txt = "ERRO BB";
-    } else if (active_ctcss_ != 0U) {
+    } else if (has_tone) {
         status_col = Color::green();
         status_txt = "SUBTOM OK";
-    } else if (carrier_) {
+    } else if (live_.carrier) {
         status_col = Color::yellow();
         status_txt = "PORTADORA";
-    } else if (hold_ && held_ctcss_ != 0U) {
-        status_col = cyan_c;
+    } else if (show_held) {
+        status_col = kCyan;
         status_txt = "HOLD";
     }
-
-    painter.fill_rectangle(area, bg_card);
-    painter.draw_rectangle(area, (active_ctcss_ != 0U) ? Color::green() : border_c);
+    painter.draw_rectangle(card, has_tone ? Color::green() : kBorder);
 
     // Etiqueta de estado no canto superior esquerdo
     const Style badge_style{font::fixed_8x16(), status_col, Color::black()};
-    painter.fill_rectangle({static_cast<Coord>(x0 + 4), static_cast<Coord>(y0 + 4), 96, 18}, status_col);
-    painter.draw_string({static_cast<Coord>(x0 + 8), static_cast<Coord>(y0 + 5)}, badge_style, status_txt);
-
-    // Indicação de modo HOLD e RSSI no canto superior direito
-    const std::string rssi_txt = (hold_ ? "H " : "") + std::string{"S"} + to_string_dec_uint(rssi_);
-    const Style s5_info{font::fixed_5x8(), bg_card, hold_ ? cyan_c : Color::light_grey()};
-    const Coord info_x = static_cast<Coord>(x0 + w - static_cast<Coord>(rssi_txt.size() * 5) - 6);
-    painter.draw_string({info_x, static_cast<Coord>(y0 + 8)}, s5_info, rssi_txt);
+    painter.fill_rectangle({card.left() + 4, card.top() + 4, 96, 18}, status_col);
+    painter.draw_string({card.left() + 8, card.top() + 5}, badge_style, status_txt);
 
     // Leitura principal do subtom
-    char tone_buf[24];
-    const size_t tone_len = format_ctcss(shown_ctcss, tone_buf, sizeof(tone_buf));
-    const Color tone_col  = (shown_ctcss != 0U) ? Color::white() : Color(110, 118, 136);
-    const Style tone_style{font::fixed_8x16(), bg_card, tone_col};
-    painter.draw_string({static_cast<Coord>(x0 + 6), static_cast<Coord>(y0 + 27)},
-                        tone_style, std::string_view{tone_buf, tone_len});
-
-    // Barra de RSSI com marcador de squelch
-    const Coord bar_x = static_cast<Coord>(x0 + 6);
-    const Coord bar_y = static_cast<Coord>(y0 + h - 16);
-    const Coord bar_w = static_cast<Coord>(w - 12);
-    const Coord bar_h = 10;
-
-    painter.fill_rectangle({bar_x, bar_y, bar_w, bar_h}, Color(36, 40, 54));
-    const Coord fill_w = static_cast<Coord>((static_cast<int>(bar_w) * static_cast<int>(rssi_)) / 100);
-    if (fill_w > 0) {
-        painter.fill_rectangle({bar_x, bar_y, fill_w, bar_h}, carrier_ ? Color::green() : blue_c);
-    }
-    const Coord sq_x = static_cast<Coord>(bar_x + (static_cast<int>(bar_w) * static_cast<int>(squelch_)) / 100);
-    painter.draw_vline({sq_x, static_cast<Coord>(bar_y - 2)}, static_cast<Coord>(bar_h + 4), Color::yellow());
-}
-
-void SubtoneDashboard::draw_dtmf_bar(Painter& painter, Rect area) {
-    const Coord x0 = area.left();
-    const Coord y0 = area.top();
-    const Color bg_card  = Color(12, 16, 24);
-    const Color border_c = Color(56, 64, 84);
-    const Color cyan_c   = Color(0, 220, 255);
-
-    painter.fill_rectangle(area, bg_card);
-    painter.draw_rectangle(area, border_c);
-
-    char line[28];
-    size_t p = 0;
-    p = append_str(line, sizeof(line), p, "DTMF: ");
-    p = append_str(line, sizeof(line), p, (dtmf_len_ > 0U) ? dtmf_buf_ : "--");
-
-    const Style dtmf_style{font::fixed_8x16(), bg_card,
-                           (dtmf_len_ > 0U) ? cyan_c : Color::light_grey()};
-    painter.draw_string({static_cast<Coord>(x0 + 6), static_cast<Coord>(y0 + 4)},
-                        dtmf_style, std::string_view{line, p});
-}
-
-void SubtoneDashboard::draw_history(Painter& painter, Rect area) {
-    const Coord x0 = area.left();
-    const Coord y0 = area.top();
-    const Coord w  = area.width();
-    const Coord h  = area.height();
-
-    const Color bg_darkest = Theme::getInstance()->bg_darkest->background;
-    const Color border_c   = Color(56, 64, 84);
-    const Color cyan_c     = Color(0, 220, 255);
-
-    painter.fill_rectangle(area, bg_darkest);
-    painter.draw_rectangle(area, border_c);
-
-    const Style s5_hdr{font::fixed_5x8(), bg_darkest, Color::yellow()};
-    painter.draw_string({static_cast<Coord>(x0 + 5), static_cast<Coord>(y0 + 4)},
-                        s5_hdr, "HISTORICO");
-    painter.draw_hline({static_cast<Coord>(x0 + 2), static_cast<Coord>(y0 + 14)},
-                       static_cast<Coord>(w - 4), border_c);
-
-    const Coord list_top = static_cast<Coord>(y0 + 18);
-    const int avail_h    = static_cast<int>(y0 + h - list_top - 2);
-    const bool compact   = (avail_h < 120) || (w < 200);
-    const int row_h      = compact ? 11 : 16;
-    const size_t max_rows = (avail_h > 0) ? static_cast<size_t>(avail_h / row_h) : 0U;
-
-    if (history_count_ == 0U && max_rows > 0U) {
-        painter.draw_string({static_cast<Coord>(x0 + 6), static_cast<Coord>(list_top + 2)},
-                            *Theme::getInstance()->fg_light, "Sem capturas...");
+    Rect line{card.left() + 6, card.top() + 27, card.width() - 12, 16};
+    const Style dim{font::fixed_8x16(), kCardBg, kDimText};
+    if (shown.type == SubtoneRxIPC::kEventNone) {
+        draw_line(painter, line, dim, "SEM SUBTOM");
         return;
     }
 
-    const size_t rows = (history_count_ < max_rows) ? history_count_ : max_rows;
-    const bool wide   = (w >= 260);
+    char text[24];
+    const Style bright{font::fixed_8x16(), kCardBg, Color::white()};
+    size_t len = append_reading(text, sizeof(text), 0U, shown);
+    if (shown.type != SubtoneRxIPC::kEventDcs) {
+        draw_line(painter, line, bright, std::string_view{text, len});
+        return;
+    }
+    const int used = painter.draw_string(line.location(), bright, std::string_view{text, len});
+    len = append_dcs_alt(text, sizeof(text), append_str(text, sizeof(text), 0U, " "), shown);
+    draw_line(painter, {line.left() + used, line.top(), line.width() - used, line.height()},
+              dim, std::string_view{text, len});
+}
+
+void SubtoneDashboard::draw_meter(Painter& painter, Rect card) {
+    // Modo HOLD e nível de sinal no canto superior direito
+    char text[8];
+    size_t len = append_str(text, sizeof(text), 0U, live_.hold ? "H S" : "  S");
+    len = pad_to(text, sizeof(text), append_uint(text, sizeof(text), len, live_.rssi), 6U);
+    const Style s5_info{font::fixed_5x8(), kCardBg, live_.hold ? kCyan : Color::light_grey()};
+    painter.draw_string({card.right() - 36, card.top() + 8}, s5_info, std::string_view{text, len});
+
+    // Barra de sinal com o marcador do squelch, em faixas que não se sobrepõem
+    const int x    = card.left() + 6;
+    const int y    = card.bottom() - 16;
+    const int w    = card.width() - 12;
+    const int h    = 10;
+    const int fill = (w * live_.rssi) / 100;
+    const int sq   = (w * live_.squelch) / 100;
+
+    const auto band = [&](int from, int to, int top, int height, Color color) {
+        if (to > from) painter.fill_rectangle({x + from, top, to - from, height}, color);
+    };
+    const auto side = [&](int from, int to) {
+        const int mid = (fill < from) ? from : (fill > to) ? to : fill;
+        band(from, mid, y, h, live_.carrier ? Color::green() : kBlue);
+        band(mid, to, y, h, kMeterBg);
+        band(from, to, y - 2, 2, kCardBg);
+        band(from, to, y + h, 2, kCardBg);
+    };
+    side(0, sq);
+    side(sq + 1, w);
+    painter.draw_vline({x + sq, y - 2}, h + 4, Color::yellow());
+}
+
+void SubtoneDashboard::draw_dtmf(Painter& painter, Rect area) {
+    // Se não couber tudo, mostra os dígitos mais novos
+    const size_t cols  = static_cast<size_t>((area.width() - 12) / 8);
+    const size_t room  = (cols > 6U) ? (cols - 6U) : 0U;
+    const char* digits = (dtmf_len_ > room) ? (dtmf_buf_ + (dtmf_len_ - room)) : dtmf_buf_;
+
+    char text[kMaxDtmf + 8U];
+    size_t len = append_str(text, sizeof(text), 0U, "DTMF: ");
+    len = append_str(text, sizeof(text), len, (dtmf_len_ > 0U) ? digits : "--");
+
+    const Style style{font::fixed_8x16(), kDtmfBg, (dtmf_len_ > 0U) ? kCyan : Color::light_grey()};
+    draw_line(painter, {area.left() + 6, area.top() + 4, area.width() - 12, 16}, style, std::string_view{text, len});
+}
+
+void SubtoneDashboard::draw_history(Painter& painter, Rect area) {
+    const Color bg        = Theme::getInstance()->bg_darkest->background;
+    const int   list_top  = area.top() + 18;
+    const int   avail_h   = area.bottom() - list_top - 2;
+    const bool  compact   = (avail_h < 120) || (area.width() < 200);
+    const bool  wide      = area.width() >= 260;
+    const int   row_h     = compact ? 11 : 16;
+    const Font& row_font  = compact ? font::fixed_5x8() : font::fixed_8x16();
+    const size_t max_rows = (avail_h > 0) ? static_cast<size_t>(avail_h / row_h) : 0U;
+    const size_t rows     = (history_count_ < max_rows) ? history_count_ : max_rows;
+
+    const auto row = [&](size_t i, Color color, std::string_view text) {
+        draw_line(painter, {area.left() + 6, list_top + static_cast<int>(i) * row_h, area.width() - 12, row_h},
+                  Style{row_font, bg, color}, text);
+    };
 
     for (size_t i = 0; i < rows; ++i) {
         const auto& e = history_[i];
-        char fbuf[16];
-        char line[40];
-        format_freq_mhz(e.freq_hz, fbuf, sizeof(fbuf));
+        char text[48];
+        size_t p = append_freq_mhz(text, sizeof(text), 0U, e.freq_hz);
+        p = append_str(text, sizeof(text), p, wide ? " MHz  " : " ");
 
-        size_t p = 0;
-        p = append_str(line, sizeof(line), p, fbuf);
-        if (wide) {
-            p = append_str(line, sizeof(line), p, " MHz  ");
+        const size_t level_column = p + 14U;
+        Color color = Color::white();
+        if (e.reading.type == SubtoneRxIPC::kEventDtmf) {
+            const char digit[2] = {e.dtmf_char, '\0'};
+            color = kCyan;
+            p = append_str(text, sizeof(text), p, "DTMF ");
+            p = append_str(text, sizeof(text), p, digit);
         } else {
-            p = append_str(line, sizeof(line), p, " ");
-        }
-
-        if (e.is_dtmf) {
-            p = append_str(line, sizeof(line), p, "DTMF ");
-            if ((p + 1U) < sizeof(line)) {
-                line[p++] = e.dtmf_char;
-                line[p]   = '\0';
-            }
-            if (wide) {
-                p = append_str(line, sizeof(line), p, "      S");
-                p = append_uint(line, sizeof(line), p, e.rssi, 2U);
-            }
-        } else {
-            if (wide) {
-                p = append_str(line, sizeof(line), p, "CTCSS ");
-            }
-            p = append_uint(line, sizeof(line), p, static_cast<uint32_t>(e.ctcss_tenths / 10U));
-            p = append_str(line, sizeof(line), p, ".");
-            p = append_uint(line, sizeof(line), p, static_cast<uint32_t>(e.ctcss_tenths % 10U));
-            p = append_str(line, sizeof(line), p, "Hz");
-            if (wide) {
-                p = append_str(line, sizeof(line), p, " S");
-                p = append_uint(line, sizeof(line), p, e.rssi, 2U);
+            p = append_reading(text, sizeof(text), p, e.reading);
+            if (e.reading.type == SubtoneRxIPC::kEventDcs) {
+                color = kAmber;
+                p = append_dcs_alt(text, sizeof(text), p, e.reading);
             }
         }
-
-        const Style row_style{compact ? font::fixed_5x8() : font::fixed_8x16(),
-                              bg_darkest,
-                              e.is_dtmf ? cyan_c : Color::white()};
-        const Coord ry = static_cast<Coord>(list_top + static_cast<int>(i) * row_h);
-        painter.draw_string({static_cast<Coord>(x0 + 6), ry}, row_style, std::string_view{line, p});
+        p = pad_to(text, sizeof(text), p, level_column);
+        p = append_str(text, sizeof(text), p, " S");
+        p = append_uint(text, sizeof(text), p, e.rssi, 2U);
+        row(i, color, std::string_view{text, p});
     }
+
+    if (rows == 0U && max_rows > 0U) {
+        row(0U, Theme::getInstance()->fg_light->foreground, "Sem capturas...");
+    }
+    for (size_t i = (rows > 0U) ? rows : 1U; i < rows_on_screen_; ++i) {
+        row(i, bg, {});  // Linhas que sobraram depois do Clear
+    }
+    rows_on_screen_ = rows;
 }
 
 void SubtoneDashboard::paint(Painter& painter) {
-    const auto r  = screen_rect();
-    const Coord x0 = r.left();
-    const Coord y0 = r.top();
-    const Coord w  = r.width();
-    const Coord h  = r.height();
+    // A tela é refeita inteira na abertura ou ao voltar de outra janela
+    const bool full     = (parts_ == 0U) || (parent() && parent()->dirty());
+    const uint8_t parts = full ? 0xFFU : parts_;
+    parts_ = 0U;
 
-    painter.fill_rectangle(r, Theme::getInstance()->bg_darkest->background);
-
-    const Coord pad      = 4;
-    const bool landscape = (w > h);
-
-    if (landscape) {
-        // Modo horizontal (ex.: 320x240)
-        const Coord left_w = static_cast<Coord>(w / 2 - pad);
-        const Rect card_r{static_cast<Coord>(x0 + pad), static_cast<Coord>(y0 + pad), left_w, 68};
-        const Rect dtmf_r{static_cast<Coord>(x0 + pad), static_cast<Coord>(y0 + pad + 68 + pad), left_w, 24};
-        const Coord hx = static_cast<Coord>(x0 + pad + left_w + pad);
-        const Rect hist_r{hx, static_cast<Coord>(y0 + pad),
-                          static_cast<Coord>(w - left_w - pad * 3), static_cast<Coord>(h - pad * 2)};
-        draw_main_card(painter, card_r);
-        draw_dtmf_bar(painter, dtmf_r);
-        draw_history(painter, hist_r);
-    } else {
-        // Modo vertical (320x480 PortaRF e 240x320 H2/H4M)
-        const Coord inner_w = static_cast<Coord>(w - pad * 2);
-        const Coord card_h  = (h >= 340) ? 72 : 66;
-        const Coord dtmf_h  = 24;
-        const Coord card_y  = static_cast<Coord>(y0 + pad);
-        const Coord dtmf_y  = static_cast<Coord>(card_y + card_h + pad);
-        const Coord hist_y  = static_cast<Coord>(dtmf_y + dtmf_h + pad);
-        const Coord hist_h  = static_cast<Coord>((y0 + h) - hist_y - pad);
-
-        draw_main_card(painter, {static_cast<Coord>(x0 + pad), card_y, inner_w, card_h});
-        draw_dtmf_bar(painter, {static_cast<Coord>(x0 + pad), dtmf_y, inner_w, dtmf_h});
-        if (hist_h > 24) {
-            draw_history(painter, {static_cast<Coord>(x0 + pad), hist_y, inner_w, hist_h});
-        }
+    const Layout l = layout();
+    if (full) {
+        rows_on_screen_ = 0U;
+        draw_frames(painter, l);
     }
+    if (parts & kPartStatus)  draw_status(painter, l.card);
+    if (parts & kPartMeter)   draw_meter(painter, l.card);
+    if (parts & kPartDtmf)    draw_dtmf(painter, l.dtmf);
+    if (parts & kPartHistory) draw_history(painter, l.history);
 }
 
 /* SubtoneRxView *********************************************************/
@@ -346,6 +392,7 @@ SubtoneRxView::SubtoneRxView(NavigationView& nav)
         &field_rf_amp,
         &field_lna,
         &field_vga,
+        &field_volume,
         &field_squelch,
         &btn_hold,
         &btn_clear,
@@ -357,7 +404,7 @@ SubtoneRxView::SubtoneRxView(NavigationView& nav)
     btn_hold.on_select      = [this](Button&) { toggle_hold(); };
     btn_clear.on_select     = [this](Button&) { clear_all(); };
 
-    // Receção NFM com desvio padrão -fs/4 (evita componente DC)
+    // Recepção NFM com desvio padrão -fs/4 (evita componente DC)
     receiver_model.set_use_quarter_rate_offset(true);
     receiver_model.set_sampling_rate(SubtoneRxIPC::kBasebandSampleRate);
     receiver_model.set_baseband_bandwidth(SubtoneRxIPC::kBasebandBandwidth);
@@ -375,11 +422,16 @@ SubtoneRxView::SubtoneRxView(NavigationView& nav)
     if (bb_ok_) {
         bb_ok_ = receiver_model.enable();
     }
+    if (bb_ok_) {
+        audio::set_rate(audio::Rate::Hz_48000);
+        audio::output::start();
+    }
 
-    dashboard.set_live_state(0U, ipc_.squelch_threshold, false, 0U, hold_, bb_ok_);
+    refresh_live_state();
 }
 
 SubtoneRxView::~SubtoneRxView() {
+    audio::output::stop();
     receiver_model.disable();
     baseband::shutdown();
     Theme::destroy();
@@ -389,6 +441,24 @@ void SubtoneRxView::focus() {
     field_frequency.focus();
 }
 
+void SubtoneRxView::refresh_live_state() {
+    SubtoneLiveState now{};
+    now.rssi    = ipc_.rssi;
+    now.squelch = ipc_.squelch_threshold;
+    now.carrier = (ipc_.carrier_active != 0U);
+    now.hold    = hold_;
+    now.bb_ok   = bb_ok_;
+
+    const uint16_t dcs   = ipc_.active_dcs;
+    const uint16_t ctcss = ipc_.active_ctcss_tenths;
+    if (dcs != 0U) {
+        now.active = {SubtoneRxIPC::kEventDcs, dcs, ipc_.active_dcs_alt};
+    } else if (ctcss != 0U) {
+        now.active = {SubtoneRxIPC::kEventCtcss, ctcss, 0U};
+    }
+    dashboard.set_live_state(now);
+}
+
 void SubtoneRxView::apply_squelch(int32_t value) {
     ipc_.squelch_threshold = static_cast<uint8_t>(value);
     baseband::signal();
@@ -396,16 +466,10 @@ void SubtoneRxView::apply_squelch(int32_t value) {
 
 void SubtoneRxView::toggle_hold() {
     hold_ = !hold_;
-    dashboard.set_live_state(ipc_.rssi,
-                             ipc_.squelch_threshold,
-                             ipc_.carrier_active != 0U,
-                             ipc_.active_ctcss_tenths,
-                             hold_,
-                             bb_ok_);
+    refresh_live_state();
 }
 
 void SubtoneRxView::clear_all() {
-    last_logged_ctcss_ = 0U;
     dashboard.clear();
 }
 
@@ -421,22 +485,14 @@ void SubtoneRxView::on_baseband_event() {
         rd++;
 
         SubtoneHistoryEntry h{};
-        h.freq_hz = field_frequency.value();
-        h.rssi    = ev.rssi;
-
-        if (ev.type == SubtoneRxIPC::kEventCtcss && ev.ctcss_tenths_hz != 0U) {
-            if (ev.ctcss_tenths_hz != last_logged_ctcss_) {
-                last_logged_ctcss_ = ev.ctcss_tenths_hz;
-                h.is_dtmf          = false;
-                h.ctcss_tenths     = ev.ctcss_tenths_hz;
-                dashboard.push_history(h);
-            }
-        } else if (ev.type == SubtoneRxIPC::kEventDtmf && ev.dtmf_char != 0) {
-            h.is_dtmf   = true;
-            h.dtmf_char = ev.dtmf_char;
+        h.freq_hz   = field_frequency.value();
+        h.reading   = {ev.type, ev.value, ev.dcs_alt};
+        h.dtmf_char = ev.dtmf_char;
+        h.rssi      = ev.rssi;
+        if (ev.type == SubtoneRxIPC::kEventDtmf) {
             dashboard.push_dtmf(ev.dtmf_char);
-            dashboard.push_history(h);
         }
+        dashboard.push_history(h);
     }
     ipc_.read_idx = rd;
 }
@@ -448,22 +504,9 @@ void SubtoneRxView::on_framesync() {
     }
     frame_div_ = 0U;
 
-    if (!bb_ok_) {
-        return;
+    if (bb_ok_) {
+        refresh_live_state();
     }
-
-    const bool carrier   = (ipc_.carrier_active != 0U);
-    const uint16_t ctcss = ipc_.active_ctcss_tenths;
-    if (!carrier) {
-        last_logged_ctcss_ = 0U;
-    }
-
-    dashboard.set_live_state(ipc_.rssi,
-                             ipc_.squelch_threshold,
-                             carrier,
-                             ctcss,
-                             hold_,
-                             true);
 }
 
 }  // namespace ui
