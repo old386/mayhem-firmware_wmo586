@@ -1,0 +1,41 @@
+name: Compilar subtone_rx
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - firmware/application/external/subtone_rx/**
+      - .github/workflows/subtone_rx.yml
+jobs:
+  compilar:
+    runs-on: ubuntu-latest
+    container: debian:bookworm-slim
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Instalar o compilador
+        run: apt-get update && apt-get install -y git ca-certificates python3 make cmake gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib
+      - name: Baixar o app
+        uses: actions/checkout@v4
+        with:
+          path: fork
+          sparse-checkout: firmware/application/external/subtone_rx
+      - name: Compilar
+        run: |
+          git init -q kit
+          cd kit
+          git fetch -q --depth 1 https://github.com/portapack-mayhem/mayhem-mdk c60b8280594b0bebba51c8dc7c87978bc0c9da7c
+          git checkout -q FETCH_HEAD
+          cp -r ../fork/firmware/application/external/subtone_rx src/
+          cd src/subtone_rx
+          { cmake -DCMAKE_TOOLCHAIN_FILE=../common/config/arm-none-eabi-toolchain.cmake -B build -S . && make -k -C build -j4; } 2>&1 | sed -u 's/\x1b\[[0-9;]*m//g' | tee ../../../build.log
+      - name: Resumo
+        if: always()
+        run: |
+          { echo '```'; grep -iE "bundled|error|undefined ref|overflow" build.log | head -n 40 || tail -n 40 build.log; echo '```'; } >> $GITHUB_STEP_SUMMARY
+      - name: Entregar o app
+        uses: actions/upload-artifact@v4
+        with:
+          name: subtone_rx
+          path: kit/src/subtone_rx/build/subtone_rx.ppmp
+          if-no-files-found: error
