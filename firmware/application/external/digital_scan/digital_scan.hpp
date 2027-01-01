@@ -1,3 +1,9 @@
+/*
+## v1.1.0 (Claude Opus 5.6 - Max) - 01/01/2027
+- **Corrigido:** tela piscando.
+- **Adicionado:** distância da estação até a frequência sintonizada.
+- **Alterado:** o painel mantém a leitura mais importante do sinal.
+*/
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
@@ -27,7 +33,22 @@ struct DigitalHitEntry {
     uint16_t param1{0};
     uint8_t  param2{0xFF};
     int8_t   polarity{1};
+    int16_t  offset_hz{0};  // Distância entre a estação e a frequência sintonizada
     uint16_t hit_count{1};
+    uint16_t seen_at{0};    // Quadro de tela em que esta mesma leitura apareceu por último
+};
+
+struct DigitalLiveState {
+    uint8_t     rssi{0};
+    uint8_t     squelch{28};
+    uint8_t     activity{0};
+    bool        carrier{false};
+    bool        scanning{false};
+    bool        hold{false};
+    bool        bb_ok{false};
+    const char* band{""};
+    const char* step{""};
+    const char* scan_state{""};
 };
 
 class DigitalScanDashboard : public Widget {
@@ -40,32 +61,35 @@ class DigitalScanDashboard : public Widget {
 
     void paint(Painter& painter) override;
 
-    void set_live_state(uint8_t rssi,
-                        uint8_t squelch,
-                        uint8_t fsk4_act,
-                        bool carrier,
-                        bool scanning,
-                        bool hold,
-                        bool bb_ok,
-                        const char* band_label,
-                        const char* step_label,
-                        const char* scan_state_label);
-
+    void tick();  // Um quadro de tela (~60 Hz)
+    void set_live_state(const DigitalLiveState& now);
     void on_detection(const DigitalHitEntry& entry);
     void clear_active_only();
     void clear_all();
 
    private:
-    uint8_t     rssi_{0};
-    uint8_t     squelch_{25};
-    uint8_t     fsk4_act_{0};
-    bool        carrier_{false};
-    bool        scanning_{false};
-    bool        hold_{false};
-    bool        bb_ok_{false};
-    const char* band_label_{"Cur+2M"};
-    const char* step_label_{"12.5k"};
-    const char* scan_state_{"IDLE"};
+    // Partes do painel que podem ser redesenhadas sozinhas
+    static constexpr uint8_t kPartHead     = 1U;   // Moldura, modo e detalhes
+    static constexpr uint8_t kPartInfo     = 2U;   // Faixa, passo e estado da varredura
+    static constexpr uint8_t kPartBar      = 4U;
+    static constexpr uint8_t kPartNumbers  = 8U;   // RSSI, SQ e MOD
+    static constexpr uint8_t kPartCounters = 16U;
+    static constexpr uint8_t kPartHistory  = 32U;
+
+    static constexpr uint16_t kKeepReading = 30U;  // 0,5 s: cobre o intervalo entre quadros de voz
+    static constexpr uint8_t  kNumbersEach = 12U;  // Números mudam até 5 vezes por segundo
+
+    struct Layout {
+        Rect card;
+        Rect counters;
+        Rect history;
+    };
+
+    uint8_t          parts_{0};
+    uint16_t         tick_{0};
+    DigitalLiveState live_{};
+    bool             numbers_pending_{false};
+    bool             stats_pending_{false};
 
     DigitalHitEntry active_{};
     bool            has_active_{false};
@@ -74,9 +98,20 @@ class DigitalScanDashboard : public Widget {
 
     DigitalHitEntry history_[kMaxHistory]{};
     size_t          history_count_{0};
+    size_t          rows_changed_{0};    // Linhas de cima que precisam ser redesenhadas
+    size_t          rows_on_screen_{0};
 
-    void draw_main_card(Painter& painter, Rect area);
-    void draw_counters_bar(Painter& painter, Rect area);
+    void   mark(uint8_t parts);
+    bool   merge(DigitalHitEntry& shown, const DigitalHitEntry& entry) const;
+    Layout layout() const;
+    Color  signal_color() const;
+
+    void draw_frames(Painter& painter, const Layout& l);
+    void draw_head(Painter& painter, Rect card);
+    void draw_info(Painter& painter, Rect card);
+    void draw_bar(Painter& painter, Rect card);
+    void draw_numbers(Painter& painter, Rect card);
+    void draw_counters(Painter& painter, Rect area);
     void draw_history(Painter& painter, Rect area);
 };
 
@@ -100,13 +135,6 @@ class DigitalScanView : public View {
         LockedDigital,
     };
 
-    struct BandPreset {
-        const char* name;
-        int64_t     start_hz;
-        int64_t     end_hz;
-        bool        relative_to_current;
-    };
-
     static DigitalScanIPC ipc_;
 
     NavigationView& nav_;
@@ -127,7 +155,27 @@ class DigitalScanView : public View {
     uint16_t active_timeout_ticks_{0};
     uint8_t  ui_div_{0};
 
+    // Um rádio DMR em simplex liga e desliga a cada 30 ms. O nível mostrado é o maior dos
+    // últimos 100 a 200 ms, e a portadora só some depois de 100 ms sem sinal.
+    static constexpr uint8_t kHoldTicks = 6U;
+    struct Peak {
+        uint8_t now{0};
+        uint8_t last{0};
+        uint8_t value() const { return (now > last) ? now : last; }
+    };
+    Peak    rssi_peak_{};
+    Peak    activity_peak_{};
+    uint8_t peak_ticks_{0};
+    uint8_t carrier_ticks_{0};
+    bool    just_tuned_{false};
+
+    bool carrier() const { return carrier_ticks_ > 0U; }
+
+    void on_retuned();
     void tune_to(int64_t freq_hz, bool update_field);
+    void step_to_next();
+    void sample_level();
+    void refresh_live_state();
     void apply_squelch(int32_t value);
     void toggle_scan();
     void cycle_band();

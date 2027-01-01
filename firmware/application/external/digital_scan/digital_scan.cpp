@@ -1,8 +1,15 @@
+/*
+## v1.1.0 (Claude Opus 5.6 - Max) - 01/01/2027
+- **Corrigido:** tela piscando; varredura abandonando rádio DMR em simplex.
+- **Adicionado:** frequência certa da estação no histórico e distância dela no painel (OFS).
+- **Alterado:** o painel mantém a leitura mais importante do sinal.
+*/
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "digital_scan.hpp"
 
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 
 using namespace portapack;
 
@@ -30,7 +37,13 @@ constexpr uint8_t kNumBands = static_cast<uint8_t>(sizeof(kBands) / sizeof(kBand
 
 constexpr int64_t kStepsHz[] = {12'500LL, 6'250LL, 25'000LL};
 constexpr const char* kStepLabels[] = {"12.5k", "6.25k", "25k"};
+// Até onde procurar a estação em volta do canal, em centenas de Hz: pouco mais que meio passo
+constexpr uint8_t kStepReach[] = {69U, 37U, 69U};
 constexpr uint8_t kNumSteps = static_cast<uint8_t>(sizeof(kStepsHz) / sizeof(kStepsHz[0]));
+
+constexpr ui::Color kCardBg{12, 16, 24};
+constexpr ui::Color kCounterBg{18, 22, 30};
+constexpr ui::Color kMeterBg{28, 32, 42};
 
 const char* proto_short_name(uint8_t proto) {
     switch (proto) {
@@ -54,22 +67,29 @@ ui::Color proto_color(uint8_t proto) {
     }
 }
 
+bool dmr_is_voice(uint8_t subtype) {
+    return (subtype & 1U) == 0U;
+}
+
 const char* dmr_subtype_name(uint8_t st) {
     switch (st) {
         case 0: return "BS VOICE";
         case 1: return "BS DATA";
         case 2: return "MS VOICE";
         case 3: return "MS DATA";
-        case 4: return "DMO1 VOX";
-        case 5: return "DMO1 DAT";
-        case 6: return "DMO2 VOX";
-        case 7: return "DMO2 DAT";
+        case 4: return "DMO1 VOICE";
+        case 5: return "DMO1 DATA";
+        case 6: return "DMO2 VOICE";
+        case 7: return "DMO2 DATA";
         default: return "SYNC";
     }
 }
 
-const char* dmr_dt_name(uint8_t dt) {
-    switch (dt) {
+const char* dmr_dt_name(const ui::DigitalHitEntry& e) {
+    if (dmr_is_voice(e.subtype)) {
+        return "VOICE";
+    }
+    switch (e.param2) {
         case 0:  return "PI";
         case 1:  return "VLC";
         case 2:  return "TLC";
@@ -81,7 +101,7 @@ const char* dmr_dt_name(uint8_t dt) {
         case 8:  return "R3/4";
         case 9:  return "IDLE";
         case 10: return "R1/1";
-        default: return "DAT";
+        default: return "DATA";
     }
 }
 
@@ -104,9 +124,13 @@ const char* nxdn_ch_name(uint8_t st) {
         case 0: return "RCCH";
         case 1: return "RTCH";
         case 2: return "RDCH";
-        case 3: return "RTCH_C";
-        default: return "CH";
+        default: return "RTCH_C";
     }
+}
+
+// Quem está transmitindo: a repetidora (DL) ou um rádio (UL)
+const char* nxdn_dir_name(uint8_t st) {
+    return (st & 0x10U) ? "DL" : "UL";
 }
 
 const char* m17_subtype_name(uint8_t st) {
@@ -118,6 +142,30 @@ const char* m17_subtype_name(uint8_t st) {
     }
 }
 
+// Color Code ou NAC, com tracinhos quando não deu para ler
+void format_code(const ui::DigitalHitEntry& e, char* out, size_t n) {
+    const bool known = e.param1 != DigitalScanIPC::kUnknownCode;
+    if (e.proto == DigitalScanIPC::PROTO_P25) {
+        std::snprintf(out, n, known ? "%03X" : "---", static_cast<unsigned>(e.param1 & 0xFFFU));
+    } else {
+        std::snprintf(out, n, known ? "%02u" : "--", static_cast<unsigned>(e.param1 & 0x0FU));
+    }
+}
+
+// Frequência da estação. Perto do centro vale a sintonizada. Mais longe, a medida, levada
+// para a grade dos canais: múltiplos de 2,5 kHz ou, se bater muito melhor, de 6,25 kHz.
+int64_t station_freq(int64_t tuned_hz, int32_t offset_hz) {
+    if (offset_hz > -1900 && offset_hz < 1900) {
+        return tuned_hz;
+    }
+    const auto nearest = [](int64_t f, int64_t grid) { return ((f + grid / 2) / grid) * grid; };
+    const auto error   = [](int64_t a, int64_t b) { return (a > b) ? (a - b) : (b - a); };
+    const int64_t f    = tuned_hz + offset_hz;
+    const int64_t wide = nearest(f, 2'500);
+    const int64_t fine = nearest(f, 6'250);
+    return (error(f, fine) + 500 < error(f, wide)) ? fine : wide;
+}
+
 void format_freq_mhz(int64_t freq_hz, char* out, size_t n) {
     if (freq_hz < 0) freq_hz = 0;
     const uint32_t mhz = static_cast<uint32_t>(freq_hz / 1'000'000LL);
@@ -127,22 +175,17 @@ void format_freq_mhz(int64_t freq_hz, char* out, size_t n) {
                   static_cast<unsigned long>(rem));
 }
 
+// Detalhe da linha do histórico, com até 12 caracteres
 void format_detail(const ui::DigitalHitEntry& e, char* out, size_t n) {
+    char code[8]{};
+    format_code(e, code, sizeof(code));
     switch (e.proto) {
         case DigitalScanIPC::PROTO_DMR:
-            if (e.param2 != 0xFFU) {
-                std::snprintf(out, n, "CC:%02u %-4s",
-                              static_cast<unsigned>(e.param1 & 0x0FU),
-                              dmr_dt_name(e.param2));
-            } else {
-                std::snprintf(out, n, "%-8s", dmr_subtype_name(e.subtype));
-            }
+            std::snprintf(out, n, "CC:%s %s", code, dmr_dt_name(e));
             break;
 
         case DigitalScanIPC::PROTO_P25:
-            std::snprintf(out, n, "NAC:%03X %-4s",
-                          static_cast<unsigned>(e.param1 & 0xFFFU),
-                          p25_duid_name(e.subtype));
+            std::snprintf(out, n, "NAC:%s %s", code, p25_duid_name(e.subtype));
             break;
 
         case DigitalScanIPC::PROTO_YSF:
@@ -150,18 +193,64 @@ void format_detail(const ui::DigitalHitEntry& e, char* out, size_t n) {
             break;
 
         case DigitalScanIPC::PROTO_NXDN:
-            std::snprintf(out, n, "%-4s %s",
-                          nxdn_ch_name(e.subtype),
-                          (e.subtype & 0x10U) ? "UL" : "DL");
+            std::snprintf(out, n, "%-4s %s", nxdn_ch_name(e.subtype), nxdn_dir_name(e.subtype));
             break;
 
         case DigitalScanIPC::PROTO_M17:
-            std::snprintf(out, n, "%-6s", m17_subtype_name(e.subtype));
+            std::snprintf(out, n, "%s", m17_subtype_name(e.subtype));
             break;
 
         default:
             std::snprintf(out, n, "--");
             break;
+    }
+}
+
+bool same_reading(const ui::DigitalHitEntry& a, const ui::DigitalHitEntry& b) {
+    return a.proto == b.proto && a.subtype == b.subtype && a.param1 == b.param1 &&
+           a.param2 == b.param2 && a.polarity == b.polarity;
+}
+
+// Importância da leitura para ficar na tela: voz, depois dados e controle, depois canal
+// ocioso. Com o mesmo peso, vale mais a que tem o Color Code ou o NAC lido.
+uint8_t reading_rank(const ui::DigitalHitEntry& e) {
+    uint8_t rank = 4U;
+    switch (e.proto) {
+        case DigitalScanIPC::PROTO_DMR:
+            if (dmr_is_voice(e.subtype)) {
+                rank = 6U;
+            } else if (e.param2 == 9U || e.param2 == 0xFFU) {
+                rank = 2U;
+            }
+            break;
+        case DigitalScanIPC::PROTO_P25:
+            if (e.subtype == 0x5U || e.subtype == 0xAU) {
+                rank = 6U;
+            } else if (e.subtype == 0xFFU) {
+                rank = 2U;
+            }
+            break;
+        case DigitalScanIPC::PROTO_M17:
+            if (e.subtype != 0U) rank = 6U;
+            break;
+        default:
+            break;
+    }
+    return (e.param1 != DigitalScanIPC::kUnknownCode) ? static_cast<uint8_t>(rank + 1U) : rank;
+}
+
+// Escreve por cima do texto anterior com fundo opaco e completa a linha até o fim da
+// área. Como nada é apagado antes, a troca de texto não pisca.
+void draw_line(ui::Painter& painter, ui::Rect area, const ui::Style& style, std::string_view text) {
+    const int    char_w = style.font.char_width();
+    const size_t cols   = static_cast<size_t>(area.width() / char_w);
+    if (text.size() > cols) text = text.substr(0, cols);
+
+    painter.draw_string(area.location(), style, text);
+    const int used = static_cast<int>(text.size()) * char_w;
+    if (used < area.width()) {
+        painter.fill_rectangle({area.left() + used, area.top(), area.width() - used, style.font.line_height()},
+                               style.background);
     }
 }
 
@@ -173,57 +262,104 @@ DigitalScanIPC DigitalScanView::ipc_{};
 
 // ======================== DigitalScanDashboard ========================
 
-void DigitalScanDashboard::set_live_state(uint8_t rssi,
-                                          uint8_t squelch,
-                                          uint8_t fsk4_act,
-                                          bool carrier,
-                                          bool scanning,
-                                          bool hold,
-                                          bool bb_ok,
-                                          const char* band_label,
-                                          const char* step_label,
-                                          const char* scan_state_label) {
-    rssi_       = rssi;
-    squelch_    = squelch;
-    fsk4_act_   = fsk4_act;
-    carrier_    = carrier;
-    scanning_   = scanning;
-    hold_       = hold;
-    bb_ok_      = bb_ok;
-    band_label_ = band_label;
-    step_label_ = step_label;
-    scan_state_ = scan_state_label;
-    set_dirty();
+void DigitalScanDashboard::mark(uint8_t parts) {
+    if (parts != 0U) {
+        parts_ |= parts;
+        set_dirty();
+    }
+}
+
+void DigitalScanDashboard::set_live_state(const DigitalLiveState& now) {
+    uint8_t parts = 0U;
+    if (now.rssi != live_.rssi || now.squelch != live_.squelch) {
+        parts |= kPartBar;
+        numbers_pending_ = true;
+    }
+    if (now.activity != live_.activity) {
+        numbers_pending_ = true;
+    }
+    if (now.carrier != live_.carrier || now.scanning != live_.scanning || now.bb_ok != live_.bb_ok) {
+        parts |= kPartHead | kPartBar;
+    }
+    if (now.hold != live_.hold || now.band != live_.band || now.step != live_.step ||
+        now.scan_state != live_.scan_state) {
+        parts |= kPartInfo;
+    }
+    live_ = now;
+    mark(parts);
+}
+
+void DigitalScanDashboard::tick() {
+    ++tick_;
+    if (tick_ % kNumbersEach != 0U) {
+        return;
+    }
+    uint8_t parts = 0U;
+    if (numbers_pending_) {
+        numbers_pending_ = false;
+        parts |= kPartNumbers;
+    }
+    if (stats_pending_) {
+        stats_pending_ = false;
+        parts |= kPartCounters | kPartHistory;
+        if (has_active_) parts |= kPartHead;
+    }
+    mark(parts);
+}
+
+// Junta uma leitura nova à que está na tela. Um sinal alterna entre vários tipos de quadro
+// dezenas de vezes por segundo: a tela fica com o mais importante, e só troca por outro
+// do mesmo peso quando o atual some por meio segundo. Devolve true se o texto mudou.
+bool DigitalScanDashboard::merge(DigitalHitEntry& shown, const DigitalHitEntry& entry) const {
+    shown.rssi = entry.rssi;
+    if (same_reading(shown, entry)) {
+        shown.score     = static_cast<uint8_t>((shown.score * 3U + entry.score + 2U) / 4U);
+        shown.offset_hz = static_cast<int16_t>((shown.offset_hz * 3 + entry.offset_hz) / 4);
+        shown.seen_at   = tick_;
+        return false;
+    }
+    const bool expired = static_cast<uint16_t>(tick_ - shown.seen_at) > kKeepReading;
+    const bool better  = shown.proto == entry.proto && reading_rank(entry) > reading_rank(shown);
+    if (!expired && !better) {
+        return false;
+    }
+    const uint16_t hits = shown.hit_count;
+    shown           = entry;
+    shown.hit_count = hits;
+    shown.seen_at   = tick_;
+    return true;
 }
 
 void DigitalScanDashboard::on_detection(const DigitalHitEntry& entry) {
-    active_     = entry;
-    has_active_ = true;
-
     if (entry.proto < 6U) {
         ++proto_counts_[entry.proto];
     }
+    stats_pending_ = true;
 
-    // Atualiza entrada existente se mesma frequência + mesmo protocolo
+    if (!has_active_) {
+        active_         = entry;
+        active_.seen_at = tick_;
+        has_active_     = true;
+        mark(kPartHead | kPartBar);
+    } else if (merge(active_, entry)) {
+        mark(kPartHead | kPartBar);
+    }
+
+    // Atualiza a linha existente se for a mesma frequência e o mesmo protocolo
     for (size_t i = 0; i < history_count_; ++i) {
-        if (history_[i].freq_hz == entry.freq_hz &&
-            history_[i].proto == entry.proto) {
-            DigitalHitEntry updated = entry;
-            updated.hit_count       = static_cast<uint16_t>(history_[i].hit_count + 1U);
-            // Preserva Color Code caso a deteção atual seja Voice burst (param2 == 0xFF)
-            if (entry.proto == DigitalScanIPC::PROTO_DMR &&
-                entry.param2 == 0xFFU &&
-                history_[i].param2 != 0xFFU) {
-                updated.param1 = history_[i].param1;
-                updated.param2 = history_[i].param2;
-            }
-            for (size_t j = i; j > 0; --j) {
-                history_[j] = history_[j - 1];
-            }
-            history_[0] = updated;
-            set_dirty();
-            return;
+        if (history_[i].freq_hz != entry.freq_hz || history_[i].proto != entry.proto) {
+            continue;
         }
+        DigitalHitEntry updated = history_[i];
+        const bool changed = merge(updated, entry);
+        if (updated.hit_count < 0xFFFFU) ++updated.hit_count;
+        for (size_t j = i; j > 0; --j) {
+            history_[j] = history_[j - 1];
+        }
+        history_[0] = updated;
+        if (rows_changed_ < i + 1U) rows_changed_ = i + 1U;
+        if (changed || i > 0U) mark(kPartHistory);
+        return;
     }
 
     // Insere no topo do histórico
@@ -231,214 +367,244 @@ void DigitalScanDashboard::on_detection(const DigitalHitEntry& entry) {
     for (size_t j = limit; j > 0; --j) {
         history_[j] = history_[j - 1];
     }
-    history_[0] = entry;
+    history_[0]         = entry;
+    history_[0].seen_at = tick_;
     if (history_count_ < kMaxHistory) {
         ++history_count_;
     }
-    set_dirty();
+    rows_changed_ = history_count_;
+    mark(kPartCounters | kPartHistory);
 }
 
 void DigitalScanDashboard::clear_active_only() {
-    has_active_ = false;
-    set_dirty();
+    if (has_active_) {
+        has_active_ = false;
+        mark(kPartHead | kPartBar);
+    }
 }
 
 void DigitalScanDashboard::clear_all() {
     has_active_    = false;
     history_count_ = 0U;
+    rows_changed_  = 0U;
     for (size_t i = 0; i < 6U; ++i) {
         proto_counts_[i] = 0U;
     }
-    set_dirty();
+    mark(kPartHead | kPartBar | kPartCounters | kPartHistory);
 }
 
-void DigitalScanDashboard::paint(Painter& painter) {
-    const Rect r = screen_rect();
-    painter.fill_rectangle(r, Color::black());
-
+DigitalScanDashboard::Layout DigitalScanDashboard::layout() const {
+    const Rect  r      = screen_rect();
     const Coord card_h = 84;
     const Coord cnt_h  = 16;
 
-    const Rect card_rect{r.left() + 2, r.top() + 2, r.width() - 4, card_h};
-    const Rect cnt_rect{r.left() + 2, card_rect.bottom() + 2, r.width() - 4, cnt_h};
-    const Rect hist_rect{r.left() + 2, cnt_rect.bottom() + 2, r.width() - 4,
-                         r.bottom() - (cnt_rect.bottom() + 4)};
-
-    draw_main_card(painter, card_rect);
-    draw_counters_bar(painter, cnt_rect);
-    if (hist_rect.height() >= 20) {
-        draw_history(painter, hist_rect);
-    }
+    const Rect card{r.left() + 2, r.top() + 2, r.width() - 4, card_h};
+    const Rect counters{r.left() + 2, card.bottom() + 2, r.width() - 4, cnt_h};
+    return {card, counters,
+            {r.left() + 2, counters.bottom() + 2, r.width() - 4, r.bottom() - (counters.bottom() + 4)}};
 }
 
-void DigitalScanDashboard::draw_main_card(Painter& painter, Rect area) {
-    const Color border = has_active_ ? proto_color(active_.proto)
-                                     : (carrier_ ? Color::yellow() : Color::dark_grey());
-    painter.fill_rectangle(area, Color{12, 16, 24});
-    painter.draw_rectangle(area, border);
-
-    const Style st_big{font::fixed_8x16(), Color{12, 16, 24},
-                       has_active_ ? proto_color(active_.proto) : Color::light_grey()};
-    const Style st_sub{font::fixed_8x16(), Color{12, 16, 24}, Color::white()};
-    const Style st_sm{font::fixed_5x8(), Color{12, 16, 24}, Color::light_grey()};
-    const Style st_hi{font::fixed_5x8(), Color{12, 16, 24}, Color::cyan()};
-
-    char line1[40]{};
-    char line2[48]{};
-
-    if (!bb_ok_) {
-        painter.draw_string({area.left() + 6, area.top() + 6}, st_big, "BASEBAND ERR");
-        painter.draw_string({area.left() + 6, area.top() + 26}, st_sm,
-                            "Requires Mayhem n_261231+ (API v5)");
-    } else if (has_active_) {
-        const char* pname = proto_short_name(active_.proto);
-        const char* sub   = "";
-        switch (active_.proto) {
-            case DigitalScanIPC::PROTO_DMR:  sub = dmr_subtype_name(active_.subtype); break;
-            case DigitalScanIPC::PROTO_P25:  sub = p25_duid_name(active_.subtype); break;
-            case DigitalScanIPC::PROTO_YSF:  sub = "C4FM"; break;
-            case DigitalScanIPC::PROTO_NXDN: sub = nxdn_ch_name(active_.subtype); break;
-            case DigitalScanIPC::PROTO_M17:  sub = m17_subtype_name(active_.subtype); break;
-            default: break;
-        }
-        std::snprintf(line1, sizeof(line1), "%-4s %s", pname, sub);
-        painter.draw_string({area.left() + 6, area.top() + 5}, st_big, line1);
-
-        switch (active_.proto) {
-            case DigitalScanIPC::PROTO_DMR:
-                if (active_.param2 != 0xFFU) {
-                    std::snprintf(line2, sizeof(line2), "CC:%02u DT:%-4s POL:%c SYNC:%u%%",
-                                  static_cast<unsigned>(active_.param1 & 0x0FU),
-                                  dmr_dt_name(active_.param2),
-                                  (active_.polarity >= 0) ? '+' : '-',
-                                  static_cast<unsigned>(active_.score));
-                } else {
-                    std::snprintf(line2, sizeof(line2), "VOICE BURST   POL:%c SYNC:%u%%",
-                                  (active_.polarity >= 0) ? '+' : '-',
-                                  static_cast<unsigned>(active_.score));
-                }
-                break;
-
-            case DigitalScanIPC::PROTO_P25:
-                std::snprintf(line2, sizeof(line2), "NAC:0x%03X DUID:%X POL:%c SYNC:%u%%",
-                              static_cast<unsigned>(active_.param1 & 0xFFFU),
-                              static_cast<unsigned>(active_.subtype & 0x0FU),
-                              (active_.polarity >= 0) ? '+' : '-',
-                              static_cast<unsigned>(active_.score));
-                break;
-
-            case DigitalScanIPC::PROTO_YSF:
-                std::snprintf(line2, sizeof(line2), "YAESU FUSION  POL:%c SYNC:%u%%",
-                              (active_.polarity >= 0) ? '+' : '-',
-                              static_cast<unsigned>(active_.score));
-                break;
-
-            case DigitalScanIPC::PROTO_NXDN:
-                std::snprintf(line2, sizeof(line2), "LICH:0x%02X %s  POL:%c SYNC:%u%%",
-                              static_cast<unsigned>(active_.param1 & 0xFFU),
-                              (active_.subtype & 0x10U) ? "UL" : "DL",
-                              (active_.polarity >= 0) ? '+' : '-',
-                              static_cast<unsigned>(active_.score));
-                break;
-
-            case DigitalScanIPC::PROTO_M17:
-                std::snprintf(line2, sizeof(line2), "M17 4FSK      POL:%c SYNC:%u%%",
-                              (active_.polarity >= 0) ? '+' : '-',
-                              static_cast<unsigned>(active_.score));
-                break;
-
-            default:
-                break;
-        }
-        painter.draw_string({area.left() + 6, area.top() + 25}, st_hi, line2);
-    } else {
-        std::snprintf(line1, sizeof(line1), "%s",
-                      scanning_ ? "SCANNING 4FSK..." : (carrier_ ? "CARRIER (NO SYNC)" : "MONITORING 4FSK"));
-        painter.draw_string({area.left() + 6, area.top() + 5}, st_sub, line1);
-        painter.draw_string({area.left() + 6, area.top() + 25}, st_sm,
-                            "DMR | P25 | YSF | NXDN | M17");
-    }
-
-    char scan_info[56]{};
-    std::snprintf(scan_info, sizeof(scan_info), "BND:%-7s STP:%-5s %s%s",
-                  band_label_, step_label_, scan_state_, hold_ ? " [HOLD]" : "");
-    painter.draw_string({area.left() + 6, area.top() + 40}, st_sm, scan_info);
-
-    const Coord bar_x = area.left() + 6;
-    const Coord bar_y = area.top() + 54;
-    const Coord bar_w = area.width() - 12;
-    const Coord bar_h = 10;
-
-    painter.fill_rectangle({bar_x, bar_y, bar_w, bar_h}, Color{28, 32, 42});
-    const Coord fill_w = static_cast<Coord>((static_cast<int32_t>(bar_w) * rssi_) / 100);
-    if (fill_w > 0) {
-        const Color bar_col = has_active_ ? proto_color(active_.proto)
-                                          : (carrier_ ? Color::green() : Color::dark_cyan());
-        painter.fill_rectangle({bar_x, bar_y, fill_w, bar_h}, bar_col);
-    }
-    const Coord sq_x = bar_x + static_cast<Coord>((static_cast<int32_t>(bar_w) * squelch_) / 100);
-    painter.fill_rectangle({sq_x, bar_y - 1, 2, bar_h + 2}, Color::red());
-
-    char rssi_txt[48]{};
-    std::snprintf(rssi_txt, sizeof(rssi_txt), "RSSI:%3u%%  SQ:%2u%%  MOD:%3u%%",
-                  static_cast<unsigned>(rssi_),
-                  static_cast<unsigned>(squelch_),
-                  static_cast<unsigned>(fsk4_act_));
-    painter.draw_string({area.left() + 6, area.top() + 68}, st_sm, rssi_txt);
+Color DigitalScanDashboard::signal_color() const {
+    return has_active_ ? proto_color(active_.proto) : (live_.carrier ? Color::yellow() : Color::dark_grey());
 }
 
-void DigitalScanDashboard::draw_counters_bar(Painter& painter, Rect area) {
-    painter.fill_rectangle(area, Color{18, 22, 30});
-    const Style st{font::fixed_5x8(), Color{18, 22, 30}, Color::white()};
+void DigitalScanDashboard::paint(Painter& painter) {
+    // A tela é refeita inteira na abertura ou ao voltar de outra janela
+    const bool full     = (parts_ == 0U) || (parent() && parent()->dirty());
+    const uint8_t parts = full ? 0xFFU : parts_;
+    parts_ = 0U;
 
-    char buf[64]{};
-    std::snprintf(buf, sizeof(buf), "DMR:%lu P25:%lu YSF:%lu NXD:%lu M17:%lu",
+    const Layout l = layout();
+    if (full) {
+        rows_on_screen_ = 0U;
+        rows_changed_   = history_count_;
+        draw_frames(painter, l);
+    }
+    if (parts & kPartHead)     draw_head(painter, l.card);
+    if (parts & kPartInfo)     draw_info(painter, l.card);
+    if (parts & kPartBar)      draw_bar(painter, l.card);
+    if (parts & kPartNumbers)  draw_numbers(painter, l.card);
+    if (parts & kPartCounters) draw_counters(painter, l.counters);
+    if (parts & kPartHistory)  draw_history(painter, l.history);
+}
+
+// Fundos, moldura e cabeçalho do histórico: só quando a tela inteira é refeita
+void DigitalScanDashboard::draw_frames(Painter& painter, const Layout& l) {
+    painter.fill_rectangle(screen_rect(), Color::black());
+    painter.fill_rectangle(l.card, kCardBg);
+    painter.fill_rectangle(l.counters, kCounterBg);
+    painter.draw_rectangle(l.history, Color::dark_grey());
+
+    const Style st_hdr{font::fixed_5x8(), Color::black(), Color::light_grey()};
+    painter.draw_string({l.history.left() + 4, l.history.top() + 3}, st_hdr,
+                        (l.history.width() >= 280) ? "FREQ(MHz)  MODE  DETAIL       RSSI HIT"
+                                                   : "FREQ(MHz) MODE DETAIL       S");
+    painter.draw_hline({l.history.left() + 1, l.history.top() + 13}, l.history.width() - 2, Color::dark_grey());
+}
+
+void DigitalScanDashboard::draw_head(Painter& painter, Rect card) {
+    painter.draw_rectangle(card, signal_color());
+
+    const Rect line_1{card.left() + 6, card.top() + 5, card.width() - 12, 16};
+    const Rect line_2{card.left() + 6, card.top() + 25, card.width() - 12, 8};
+    char text[56]{};
+
+    if (!live_.bb_ok) {
+        draw_line(painter, line_1, {font::fixed_8x16(), kCardBg, Color::light_grey()}, "BASEBAND ERR");
+        draw_line(painter, line_2, {font::fixed_5x8(), kCardBg, Color::light_grey()},
+                  "Requires Mayhem n_261231+ (API v5)");
+        return;
+    }
+    if (!has_active_) {
+        draw_line(painter, line_1, {font::fixed_8x16(), kCardBg, Color::white()},
+                  live_.scanning ? "SCANNING 4FSK..."
+                                 : (live_.carrier ? "CARRIER (NO SYNC)" : "MONITORING 4FSK"));
+        draw_line(painter, line_2, {font::fixed_5x8(), kCardBg, Color::light_grey()},
+                  "DMR | P25 | YSF | NXDN | M17");
+        return;
+    }
+
+    const char* sub = "";
+    switch (active_.proto) {
+        case DigitalScanIPC::PROTO_DMR:  sub = dmr_subtype_name(active_.subtype); break;
+        case DigitalScanIPC::PROTO_P25:  sub = p25_duid_name(active_.subtype); break;
+        case DigitalScanIPC::PROTO_YSF:  sub = "C4FM"; break;
+        case DigitalScanIPC::PROTO_NXDN: sub = nxdn_ch_name(active_.subtype); break;
+        case DigitalScanIPC::PROTO_M17:  sub = m17_subtype_name(active_.subtype); break;
+        default: break;
+    }
+    std::snprintf(text, sizeof(text), "%-4s %s", proto_short_name(active_.proto), sub);
+    draw_line(painter, line_1, {font::fixed_8x16(), kCardBg, proto_color(active_.proto)}, text);
+
+    char code[8]{};
+    char what[24]{};
+    format_code(active_, code, sizeof(code));
+    switch (active_.proto) {
+        case DigitalScanIPC::PROTO_DMR:
+            std::snprintf(what, sizeof(what), "CC:%s DT:%s", code, dmr_dt_name(active_));
+            break;
+        case DigitalScanIPC::PROTO_P25:
+            if (active_.subtype <= 0x0FU) {
+                std::snprintf(what, sizeof(what), "NAC:0x%s DUID:%X", code,
+                              static_cast<unsigned>(active_.subtype));
+            } else {
+                std::snprintf(what, sizeof(what), "NAC:0x%s DUID:-", code);
+            }
+            break;
+        case DigitalScanIPC::PROTO_YSF:
+            std::snprintf(what, sizeof(what), "YAESU FUSION");
+            break;
+        case DigitalScanIPC::PROTO_NXDN:
+            std::snprintf(what, sizeof(what), "LICH:0x%02X %s",
+                          static_cast<unsigned>(active_.param1 & 0xFFU), nxdn_dir_name(active_.subtype));
+            break;
+        default:
+            std::snprintf(what, sizeof(what), "M17 4FSK");
+            break;
+    }
+    const int32_t  ofs = active_.offset_hz;
+    const unsigned tenths = static_cast<unsigned>(((ofs < 0) ? -ofs : ofs) + 50) / 100U;
+    std::snprintf(text, sizeof(text), "%-16s POL:%c SYNC:%u%% OFS:%c%u.%uk", what,
+                  (active_.polarity >= 0) ? '+' : '-', static_cast<unsigned>(active_.score),
+                  (ofs < 0) ? '-' : '+', tenths / 10U, tenths % 10U);
+    draw_line(painter, line_2, {font::fixed_5x8(), kCardBg, Color::cyan()}, text);
+}
+
+void DigitalScanDashboard::draw_info(Painter& painter, Rect card) {
+    char text[56]{};
+    std::snprintf(text, sizeof(text), "BND:%-7s STP:%-5s %s%s",
+                  live_.band, live_.step, live_.scan_state, live_.hold ? " [HOLD]" : "");
+    draw_line(painter, {card.left() + 6, card.top() + 40, card.width() - 12, 8},
+              {font::fixed_5x8(), kCardBg, Color::light_grey()}, text);
+}
+
+// Barra de sinal com o marcador do squelch, em faixas que não se sobrepõem
+void DigitalScanDashboard::draw_bar(Painter& painter, Rect card) {
+    const Coord x    = card.left() + 6;
+    const Coord y    = card.top() + 54;
+    const Coord w    = card.width() - 12;
+    const Coord h    = 10;
+    const Coord fill = static_cast<Coord>((static_cast<int32_t>(w) * live_.rssi) / 100);
+    const Coord sq   = static_cast<Coord>((static_cast<int32_t>(w) * live_.squelch) / 100);
+    const Color on   = has_active_ ? proto_color(active_.proto)
+                                   : (live_.carrier ? Color::green() : Color::dark_cyan());
+
+    const auto band = [&](Coord from, Coord to, Coord top, Coord height, Color color) {
+        if (to > from) painter.fill_rectangle({x + from, top, to - from, height}, color);
+    };
+    const auto side = [&](Coord from, Coord to) {
+        const Coord mid = (fill < from) ? from : (fill > to) ? to : fill;
+        band(from, mid, y, h, on);
+        band(mid, to, y, h, kMeterBg);
+        band(from, to, y - 1, 1, kCardBg);
+        band(from, to, y + h, 1, kCardBg);
+    };
+    side(0, sq);
+    side(sq + 2, w);
+    painter.fill_rectangle({x + sq, y - 1, 2, h + 2}, Color::red());
+}
+
+void DigitalScanDashboard::draw_numbers(Painter& painter, Rect card) {
+    char text[48]{};
+    std::snprintf(text, sizeof(text), "RSSI:%3u%%  SQ:%2u%%  MOD:%3u%%",
+                  static_cast<unsigned>(live_.rssi),
+                  static_cast<unsigned>(live_.squelch),
+                  static_cast<unsigned>(live_.activity));
+    draw_line(painter, {card.left() + 6, card.top() + 68, card.width() - 12, 8},
+              {font::fixed_5x8(), kCardBg, Color::light_grey()}, text);
+}
+
+void DigitalScanDashboard::draw_counters(Painter& painter, Rect area) {
+    char text[80]{};
+    std::snprintf(text, sizeof(text), "DMR:%lu P25:%lu YSF:%lu NXD:%lu M17:%lu",
                   static_cast<unsigned long>(proto_counts_[DigitalScanIPC::PROTO_DMR]),
                   static_cast<unsigned long>(proto_counts_[DigitalScanIPC::PROTO_P25]),
                   static_cast<unsigned long>(proto_counts_[DigitalScanIPC::PROTO_YSF]),
                   static_cast<unsigned long>(proto_counts_[DigitalScanIPC::PROTO_NXDN]),
                   static_cast<unsigned long>(proto_counts_[DigitalScanIPC::PROTO_M17]));
-    painter.draw_string({area.left() + 4, area.top() + 4}, st, buf);
+    draw_line(painter, {area.left() + 4, area.top() + 4, area.width() - 8, 8},
+              {font::fixed_5x8(), kCounterBg, Color::white()}, text);
 }
 
 void DigitalScanDashboard::draw_history(Painter& painter, Rect area) {
-    painter.draw_rectangle(area, Color::dark_grey());
-    const Style st_hdr{font::fixed_5x8(), Color::black(), Color::light_grey()};
+    const bool   wide     = area.width() >= 280;
+    const Coord  row_h    = 11;
+    const Coord  top      = area.top() + 16;
+    const int    avail    = (area.bottom() - top - 2) / row_h;
+    const size_t max_rows = (avail > 0) ? static_cast<size_t>(avail) : 0U;
+    const size_t rows     = (history_count_ < max_rows) ? history_count_ : max_rows;
+    const size_t changed  = (rows_changed_ < rows) ? rows_changed_ : rows;
 
-    const bool wide = (area.width() >= 280);
-    painter.draw_string({area.left() + 4, area.top() + 3}, st_hdr,
-                        wide ? "FREQ(MHz)  MODE  DETAIL       RSSI HIT"
-                             : "FREQ(MHz) MODE DETAIL     S");
-    painter.draw_hline({area.left() + 1, area.top() + 13}, area.width() - 2, Color::dark_grey());
+    const auto row = [&](size_t i, Color color, std::string_view text) {
+        draw_line(painter, {area.left() + 4, top + static_cast<Coord>(i) * row_h, area.width() - 8, 8},
+                  {font::fixed_5x8(), Color::black(), color}, text);
+    };
 
-    const Coord row_h    = 11;
-    const Coord start_y  = area.top() + 16;
-    const int32_t avail  = (area.bottom() - start_y - 2) / row_h;
-    const size_t max_vis = (avail > 0) ? static_cast<size_t>(avail) : 0U;
-
-    for (size_t i = 0; i < history_count_ && i < max_vis; ++i) {
+    for (size_t i = 0; i < changed; ++i) {
         const DigitalHitEntry& e = history_[i];
-        char fbuf[16]{};
-        char dbuf[20]{};
-        char row[64]{};
-
-        format_freq_mhz(e.freq_hz, fbuf, sizeof(fbuf));
-        format_detail(e, dbuf, sizeof(dbuf));
+        char freq[16]{};
+        char detail[20]{};
+        char text[64]{};
+        format_freq_mhz(e.freq_hz, freq, sizeof(freq));
+        format_detail(e, detail, sizeof(detail));
 
         if (wide) {
-            std::snprintf(row, sizeof(row), "%-9s %-4s %-12s %3u%% %3u",
-                          fbuf, proto_short_name(e.proto), dbuf,
+            std::snprintf(text, sizeof(text), "%-9s  %-4s  %-12s %3u%% %3u",
+                          freq, proto_short_name(e.proto), detail,
                           static_cast<unsigned>(e.rssi),
                           static_cast<unsigned>(e.hit_count));
         } else {
-            std::snprintf(row, sizeof(row), "%-9s %-4s %-10.10s %2u",
-                          fbuf, proto_short_name(e.proto), dbuf,
+            std::snprintf(text, sizeof(text), "%-9s %-4s %-12s %2u",
+                          freq, proto_short_name(e.proto), detail,
                           static_cast<unsigned>(e.rssi));
         }
-
-        const Style st_row{font::fixed_5x8(), Color::black(), proto_color(e.proto)};
-        painter.draw_string({area.left() + 4, start_y + static_cast<Coord>(i) * row_h}, st_row, row);
+        row(i, proto_color(e.proto), text);
     }
+    for (size_t i = rows; i < rows_on_screen_; ++i) {
+        row(i, Color::black(), {});  // Linhas que sobraram depois do Clear
+    }
+    rows_on_screen_ = rows;
+    rows_changed_   = 0U;
 }
 
 // ======================== DigitalScanView ========================
@@ -479,6 +645,7 @@ DigitalScanView::DigitalScanView(NavigationView& nav)
     // Inicializa IPC em memória estática (BSS)
     std::memset(&ipc_, 0, sizeof(ipc_));
     ipc_.squelch_threshold = 28U;
+    ipc_.max_offset        = kStepReach[step_idx_];
     ipc_.tune_seq          = tune_seq_;
 
     // Configura rádio (usa deslocamento padrão -fs/4 para o decimador FS4)
@@ -508,10 +675,7 @@ DigitalScanView::DigitalScanView(NavigationView& nav)
     if (bb_ok_) {
         bb_ok_ = receiver_model.enable();
     }
-
-    dashboard.set_live_state(0, 28, 0, false, false, false, bb_ok_,
-                             kBands[band_idx_].name, kStepLabels[step_idx_],
-                             scan_state_text());
+    refresh_live_state();
 }
 
 DigitalScanView::~DigitalScanView() {
@@ -524,12 +688,39 @@ void DigitalScanView::focus() {
     field_frequency.focus();
 }
 
+void DigitalScanView::refresh_live_state() {
+    DigitalLiveState now{};
+    now.rssi       = rssi_peak_.value();
+    now.squelch    = ipc_.squelch_threshold;
+    now.activity   = activity_peak_.value();
+    now.carrier    = carrier();
+    now.scanning   = scanning_;
+    now.hold       = hold_;
+    now.bb_ok      = bb_ok_;
+    now.band       = kBands[band_idx_].name;
+    now.step       = kStepLabels[step_idx_];
+    now.scan_state = scan_state_text();
+    dashboard.set_live_state(now);
+}
+
 void DigitalScanView::apply_squelch(int32_t value) {
     if (value < 0) value = 0;
     if (value > 99) value = 99;
     ipc_.squelch_threshold = static_cast<uint8_t>(value);
+}
+
+// O M4 zera o detector quando vê o número novo, e o M0 ignora o que veio do canal antigo
+void DigitalScanView::on_retuned() {
+    ++tune_seq_;
+    ipc_.tune_seq = tune_seq_;
     mem_barrier();
     baseband::signal();
+
+    rssi_peak_     = {};
+    activity_peak_ = {};
+    peak_ticks_    = 0U;
+    carrier_ticks_ = 0U;
+    just_tuned_    = true;
 }
 
 void DigitalScanView::tune_to(int64_t freq_hz, bool update_field) {
@@ -539,10 +730,17 @@ void DigitalScanView::tune_to(int64_t freq_hz, bool update_field) {
     } else {
         receiver_model.set_target_frequency(freq_hz);
     }
-    ++tune_seq_;
-    ipc_.tune_seq = tune_seq_;
-    mem_barrier();
-    baseband::signal();
+    on_retuned();
+}
+
+void DigitalScanView::step_to_next() {
+    int64_t next_f = current_freq_hz_ + kStepsHz[step_idx_];
+    if (next_f > scan_end_hz_) {
+        next_f = scan_start_hz_;
+    }
+    tune_to(next_f, true);
+    scan_state_  = ScanState::Stepping;
+    state_ticks_ = 0U;
 }
 
 void DigitalScanView::toggle_scan() {
@@ -585,13 +783,14 @@ void DigitalScanView::cycle_band() {
 void DigitalScanView::cycle_step() {
     step_idx_ = static_cast<uint8_t>((step_idx_ + 1U) % kNumSteps);
     btn_step.set_text(kStepLabels[step_idx_]);
+    ipc_.max_offset = kStepReach[step_idx_];
     field_frequency.set_step(kStepsHz[step_idx_]);
 }
 
 void DigitalScanView::toggle_hold() {
     hold_ = !hold_;
     btn_hold.set_text(hold_ ? "HOLD*" : "Hold");
-    if (!hold_ && !ipc_.carrier_active) {
+    if (!hold_ && !carrier()) {
         dashboard.clear_active_only();
     }
 }
@@ -624,7 +823,7 @@ void DigitalScanView::on_baseband_event() {
         }
 
         DigitalHitEntry entry{};
-        entry.freq_hz   = current_freq_hz_;
+        entry.freq_hz   = station_freq(current_freq_hz_, det.offset_hz);
         entry.proto     = det.proto;
         entry.subtype   = det.subtype;
         entry.rssi      = det.rssi;
@@ -632,6 +831,7 @@ void DigitalScanView::on_baseband_event() {
         entry.param1    = det.param1;
         entry.param2    = det.param2;
         entry.polarity  = det.polarity;
+        entry.offset_hz = det.offset_hz;
         entry.hit_count = 1U;
 
         dashboard.on_detection(entry);
@@ -647,52 +847,58 @@ void DigitalScanView::on_baseband_event() {
     ipc_.read_idx = rd;
 }
 
+void DigitalScanView::sample_level() {
+    // No primeiro quadro depois da troca de canal ainda pode haver o nível do canal antigo
+    if (just_tuned_) {
+        just_tuned_ = false;
+        return;
+    }
+    const uint8_t rssi     = ipc_.rssi;
+    const uint8_t activity = ipc_.fsk4_activity;
+    if (rssi > rssi_peak_.now)         rssi_peak_.now = rssi;
+    if (activity > activity_peak_.now) activity_peak_.now = activity;
+    if (++peak_ticks_ >= kHoldTicks) {
+        peak_ticks_         = 0U;
+        rssi_peak_.last     = rssi_peak_.now;
+        rssi_peak_.now      = rssi;
+        activity_peak_.last = activity_peak_.now;
+        activity_peak_.now  = activity;
+    }
+
+    if (ipc_.carrier_active != 0U) {
+        carrier_ticks_ = kHoldTicks;
+    } else if (carrier_ticks_ > 0U) {
+        --carrier_ticks_;
+    }
+}
+
 void DigitalScanView::tick_scanner() {
     if (!scanning_ || hold_) {
         return;
     }
-
-    const bool carrier = (ipc_.carrier_active != 0U);
     ++state_ticks_;
 
     switch (scan_state_) {
         case ScanState::Stepping:
             if (state_ticks_ >= 3U) {
-                if (carrier) {
+                if (carrier()) {
                     scan_state_  = ScanState::DwellCarrier;
                     state_ticks_ = 0U;
                 } else {
-                    int64_t next_f = current_freq_hz_ + kStepsHz[step_idx_];
-                    if (next_f > scan_end_hz_) {
-                        next_f = scan_start_hz_;
-                    }
-                    tune_to(next_f, true);
-                    state_ticks_ = 0U;
+                    step_to_next();
                 }
             }
             break;
 
         case ScanState::DwellCarrier:
-            if (!carrier || state_ticks_ >= 48U) {
-                int64_t next_f = current_freq_hz_ + kStepsHz[step_idx_];
-                if (next_f > scan_end_hz_) {
-                    next_f = scan_start_hz_;
-                }
-                tune_to(next_f, true);
-                scan_state_  = ScanState::Stepping;
-                state_ticks_ = 0U;
+            if (!carrier() || state_ticks_ >= 48U) {
+                step_to_next();
             }
             break;
 
         case ScanState::LockedDigital:
-            if (state_ticks_ >= 180U && !carrier) {
-                int64_t next_f = current_freq_hz_ + kStepsHz[step_idx_];
-                if (next_f > scan_end_hz_) {
-                    next_f = scan_start_hz_;
-                }
-                tune_to(next_f, true);
-                scan_state_  = ScanState::Stepping;
-                state_ticks_ = 0U;
+            if (state_ticks_ >= 180U && !carrier()) {
+                step_to_next();
             }
             break;
 
@@ -714,12 +920,13 @@ void DigitalScanView::on_framesync() {
             scan_start_hz_ = field_f;
             scan_end_hz_   = field_f + kBands[band_idx_].end_hz;
         }
-        ++tune_seq_;
-        ipc_.tune_seq = tune_seq_;
-        mem_barrier();
-        baseband::signal();
+        on_retuned();
+        if (!hold_) {
+            dashboard.clear_active_only();
+        }
     }
 
+    sample_level();
     tick_scanner();
 
     if (active_timeout_ticks_ > 0U) {
@@ -729,19 +936,9 @@ void DigitalScanView::on_framesync() {
         }
     }
 
-    // Atualiza ecrã a ~15 Hz
-    if ((++ui_div_ & 3U) == 0U) {
-        dashboard.set_live_state(
-            ipc_.rssi,
-            ipc_.squelch_threshold,
-            ipc_.fsk4_activity,
-            ipc_.carrier_active != 0U,
-            scanning_,
-            hold_,
-            bb_ok_,
-            kBands[band_idx_].name,
-            kStepLabels[step_idx_],
-            scan_state_text());
+    dashboard.tick();
+    if ((++ui_div_ & 3U) == 0U) {  // Barra e estado a ~15 Hz
+        refresh_live_state();
     }
 }
 
